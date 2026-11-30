@@ -3,7 +3,7 @@ import { calculateProductMetrics } from "./analytics.ts";
 
 export interface DashboardAlert {
   id: string;
-  type: "target_reached" | "price_drop" | "near_target" | "scrape_issue";
+  type: "target_reached" | "price_drop" | "near_target" | "fake_discount" | "scrape_issue";
   level: "success" | "info" | "warning" | "error";
   title: string;
   message: string;
@@ -26,6 +26,25 @@ export function getDashboardAlerts(): DashboardAlert[] {
 
   for (const product of products) {
     const metrics = calculateProductMetrics(product.id, product.target_price);
+
+    // 0. Alerta Anti-Fraude ("Metade do Dobro" / Falso Desconto)
+    if (metrics.fake_discount.detected && metrics.current_price !== null) {
+      alerts.push({
+        id: `alert-fake-discount-${product.id}`,
+        type: "fake_discount",
+        level: "warning",
+        title: `🚨 Falso Desconto Detectado ("Metade do Dobro")`,
+        message: `${product.name} na loja ${metrics.current_store || "Online"}: ${metrics.fake_discount.reason}`,
+        productId: product.id,
+        productName: product.name,
+        currentPrice: metrics.current_price,
+        targetPrice: product.target_price,
+        diffPct: metrics.fake_discount.inflated_pct,
+        store: metrics.current_store,
+        url: metrics.current_url || product.reference_url,
+        createdAt: metrics.last_checked || new Date().toISOString(),
+      });
+    }
 
     // 1. Alerta de Preço Alvo Atingido (Tá Barato!)
     if (metrics.status === "cheap" && metrics.current_price !== null) {

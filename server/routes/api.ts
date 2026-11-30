@@ -77,21 +77,34 @@ apiRouter.get("/products", (c) => {
   }
 });
 
-// GET /api/products/:id - Detalhes completos do produto com histórico de preços
+// GET /api/products/:id - Detalhes completos do produto com histórico de preços (suporta ?asOf=<ISO>)
 apiRouter.get("/products/:id", (c) => {
   try {
     const id = c.req.param("id");
+    const asOf = c.req.query("asOf") || c.req.query("at");
     const product = db.prepare(`SELECT * FROM products WHERE id = ?`).get(id) as any;
 
     if (!product) {
       return c.json({ error: "Produto não encontrado" }, 404);
     }
 
-    const metrics = calculateProductMetrics(product.id, product.target_price);
+    const metrics = calculateProductMetrics(product.id, product.target_price, asOf ? { asOf } : undefined);
 
-    const priceHistory = db
-      .prepare(`SELECT * FROM price_history WHERE product_id = ? ORDER BY captured_at DESC`)
-      .all(id);
+    const priceHistory = asOf
+      ? db
+          .prepare(`SELECT * FROM price_history WHERE product_id = ? AND captured_at <= ? ORDER BY captured_at DESC`)
+          .all(id, asOf)
+      : db
+          .prepare(`SELECT * FROM price_history WHERE product_id = ? ORDER BY captured_at DESC`)
+          .all(id);
+
+    const revisions = asOf
+      ? db
+          .prepare(`SELECT * FROM product_revisions WHERE product_id = ? AND valid_from <= ? ORDER BY valid_from DESC`)
+          .all(id, asOf)
+      : db
+          .prepare(`SELECT * FROM product_revisions WHERE product_id = ? ORDER BY valid_from DESC`)
+          .all(id);
 
     const logs = db
       .prepare(`SELECT * FROM scrape_logs WHERE product_id = ? ORDER BY created_at DESC LIMIT 10`)
@@ -101,10 +114,51 @@ apiRouter.get("/products/:id", (c) => {
       ...product,
       metrics,
       price_history: priceHistory,
+      revisions,
       logs,
     });
   } catch (err) {
     return c.json({ error: "Erro ao carregar detalhes do produto", details: String(err) }, 500);
+  }
+});
+
+// GET /api/products/:id/as-of - Time-Travel Query (estado temporal exato do produto em ?at=<ISO>)
+apiRouter.get("/products/:id/as-of", (c) => {
+  try {
+    const id = c.req.param("id");
+    const at = c.req.query("at") || c.req.query("asOf");
+
+    if (!at || Number.isNaN(new Date(at).getTime())) {
+      return c.json({ error: "Parâmetro temporal 'at' (ISO-8601) é obrigatório e deve ser válido" }, 400);
+    }
+
+    const product = db.prepare(`SELECT * FROM products WHERE id = ?`).get(id) as any;
+    if (!product) {
+      return c.json({ error: "Produto não encontrado" }, 404);
+    }
+
+    const metrics = calculateProductMetrics(product.id, product.target_price, { asOf: at });
+    const priceHistory = db
+      .prepare(`SELECT * FROM price_history WHERE product_id = ? AND captured_at <= ? ORDER BY captured_at DESC`)
+      .all(id, at);
+    const activeRevision = db
+      .prepare(
+        `SELECT * FROM product_revisions WHERE product_id = ? AND valid_from <= ? ORDER BY valid_from DESC, rowid DESC LIMIT 1`
+      )
+      .get(id, at) as any;
+
+    return c.json({
+      product_id: product.id,
+      name: product.name,
+      as_of: at,
+      effective_target_price: metrics.effective_target_price,
+      effective_priority: activeRevision ? activeRevision.priority : product.priority,
+      active_revision: activeRevision ?? null,
+      metrics,
+      price_history: priceHistory,
+    });
+  } catch (err) {
+    return c.json({ error: "Erro ao executar consulta temporal as-of", details: String(err) }, 500);
   }
 });
 
@@ -120,6 +174,9 @@ apiRouter.post("/products", async (c) => {
 
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
+    const numericTarget = Number(target_price);
+    const numericPriority = Number(priority) || 2;
+    const cleanNegKeywords = negative_keywords?.trim() || "";
 
     db.prepare(`
       INSERT INTO products (id, name, target_price, priority, category, negative_keywords, reference_url, notes, is_active, created_at, updated_at)
@@ -127,15 +184,21 @@ apiRouter.post("/products", async (c) => {
     `).run(
       id,
       name.trim(),
-      Number(target_price),
-      Number(priority) || 2,
+      numericTarget,
+      numericPriority,
       category?.trim() || "Geral",
-      negative_keywords?.trim() || "",
+      cleanNegKeywords,
       reference_url?.trim() || "",
       notes?.trim() || "",
       now,
       now
     );
+
+    // Registra fato temporal inicial no ledger append-only product_revisions
+    db.prepare(`
+      INSERT INTO product_revisions (id, product_id, target_price, priority, negative_keywords, valid_from)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(crypto.randomUUID(), id, numericTarget, numericPriority, cleanNegKeywords, now);
 
     // Dispara a primeira checagem em background de forma assíncrona
     ScraperService.scrapeProduct(id).catch((err) =>
@@ -143,7 +206,7 @@ apiRouter.post("/products", async (c) => {
     );
 
     const created = db.prepare(`SELECT * FROM products WHERE id = ?`).get(id) as any;
-    const metrics = calculateProductMetrics(id, Number(target_price));
+    const metrics = calculateProductMetrics(id, numericTarget);
 
     return c.json({ ...created, metrics }, 201);
   } catch (err) {
@@ -151,7 +214,7 @@ apiRouter.post("/products", async (c) => {
   }
 });
 
-// PUT /api/products/:id - Atualiza produto
+// PUT /api/products/:id - Atualiza produto e emite fato temporal se meta/prioridade/filtros mudarem
 apiRouter.put("/products/:id", async (c) => {
   try {
     const id = c.req.param("id");
@@ -164,6 +227,10 @@ apiRouter.put("/products/:id", async (c) => {
     }
 
     const now = new Date().toISOString();
+    const nextTargetPrice = target_price !== undefined ? Number(target_price) : existing.target_price;
+    const nextPriority = priority !== undefined ? Number(priority) : existing.priority;
+    const nextNegKeywords =
+      negative_keywords !== undefined ? String(negative_keywords).trim() : (existing.negative_keywords || "");
 
     db.prepare(`
       UPDATE products 
@@ -171,15 +238,27 @@ apiRouter.put("/products/:id", async (c) => {
       WHERE id = ?
     `).run(
       name?.trim() || existing.name,
-      target_price !== undefined ? Number(target_price) : existing.target_price,
-      priority !== undefined ? Number(priority) : existing.priority,
+      nextTargetPrice,
+      nextPriority,
       category?.trim() || existing.category || "Geral",
-      negative_keywords !== undefined ? String(negative_keywords).trim() : (existing.negative_keywords || ""),
+      nextNegKeywords,
       reference_url !== undefined ? String(reference_url).trim() : (existing.reference_url || ""),
       notes !== undefined ? String(notes).trim() : (existing.notes || ""),
       now,
       id
     );
+
+    // Se houve mudança em atributos monitorados temporalmente, grava novo fato em product_revisions
+    if (
+      nextTargetPrice !== existing.target_price ||
+      nextPriority !== existing.priority ||
+      nextNegKeywords !== (existing.negative_keywords || "")
+    ) {
+      db.prepare(`
+        INSERT INTO product_revisions (id, product_id, target_price, priority, negative_keywords, valid_from)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `).run(crypto.randomUUID(), id, nextTargetPrice, nextPriority, nextNegKeywords, now);
+    }
 
     const updated = db.prepare(`SELECT * FROM products WHERE id = ?`).get(id) as any;
     const metrics = calculateProductMetrics(id, updated.target_price);
@@ -306,6 +385,11 @@ apiRouter.post("/seed", (c) => {
       VALUES (?, ?, ?, ?, ?, ?, '', 'Seed inicial de demonstração', 1, ?, ?)
     `);
 
+    const insertRev = db.prepare(`
+      INSERT INTO product_revisions (id, product_id, target_price, priority, negative_keywords, valid_from)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `);
+
     const insertPrice = db.prepare(`
       INSERT INTO price_history (id, product_id, price, regular_price, store, title, url, image_url, in_stock, captured_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, '', 1, ?)
@@ -317,6 +401,7 @@ apiRouter.post("/seed", (c) => {
       const pId = crypto.randomUUID();
       const createdAt = new Date(now - 30 * 86400000).toISOString();
       insertProd.run(pId, p.name, p.target_price, p.priority, p.category, p.negative_keywords, createdAt, createdAt);
+      insertRev.run(crypto.randomUUID(), pId, p.target_price, p.priority, p.negative_keywords, createdAt);
 
       for (const h of p.history) {
         const date = new Date(now - h.daysAgo * 86400000).toISOString();

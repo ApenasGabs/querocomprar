@@ -52,8 +52,31 @@ db.exec(`
     created_at TEXT NOT NULL
   );
 
+  CREATE TABLE IF NOT EXISTS product_revisions (
+    id TEXT PRIMARY KEY,
+    product_id TEXT NOT NULL,
+    target_price REAL NOT NULL,
+    priority INTEGER NOT NULL DEFAULT 2,
+    negative_keywords TEXT DEFAULT '',
+    valid_from TEXT NOT NULL,
+    FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE
+  );
+
   CREATE INDEX IF NOT EXISTS idx_price_history_product_id ON price_history(product_id);
   CREATE INDEX IF NOT EXISTS idx_price_history_captured_at ON price_history(captured_at);
+  CREATE INDEX IF NOT EXISTS idx_product_revisions_product_valid ON product_revisions(product_id, valid_from);
+
+  CREATE TRIGGER IF NOT EXISTS trg_price_history_immutable_update
+  BEFORE UPDATE ON price_history
+  BEGIN
+    SELECT RAISE(ABORT, 'price_history is an immutable append-only temporal ledger: UPDATE is prohibited');
+  END;
+
+  CREATE TRIGGER IF NOT EXISTS trg_product_revisions_immutable_update
+  BEFORE UPDATE ON product_revisions
+  BEGIN
+    SELECT RAISE(ABORT, 'product_revisions is an immutable append-only temporal ledger: UPDATE is prohibited');
+  END;
 `);
 
 // Migração resiliente de schema legado
