@@ -8,5 +8,11 @@ Faz parte do ecossistema de ferramentas pessoais da família `quero*` (`querovag
 - **Frontend:** React + Vite + Tailwind CSS + Lucide React + Recharts
 - **Backend:** Node.js + Fastify / Express (TypeScript)
 - **Banco de Dados:** SQLite WAL (arquivo único local com Drizzle ORM)
-- **Scraper Engine:** Coletor HTTP/API com fallback inteligente para Browserless remoto
+- **Scraper Engine:** Coleta real em camadas (Camada 1: HTTP + JSON-LD/OpenGraph + `reference_url` com proteção SSRF; Camada 2: fallback para microserviço `browser-use-worker` via CDP no Browserless; Camada 3: erro explícito em `scrape_logs` sem preços simulados)
 - **Deploy:** Container Docker único para Homelab (ZimaOS / CasaOS)
+
+## ⚙️ Variáveis de Ambiente
+- `PORT`: porta HTTP do backend (padrão `3001`).
+- `DATA_DIR`: diretório do banco SQLite (padrão `/app/data`).
+- `SCRAPER_CRON`: agendamento cron de coleta (padrão `0 8,20 * * *`).
+- `BROWSER_USE_WORKER_URL`: URL base do microserviço `browser-use-worker` (ex.: `http://localhost:8795`), usado como fallback CDP quando a coleta HTTP não retorna ofertas.
