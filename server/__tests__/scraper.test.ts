@@ -260,4 +260,25 @@ describe("ScraperService — coleta real em camadas (HTTP/JSON-LD + Browser Use 
     await ScraperService.scrapeProduct(productId);
     expect(requestedUrls.some((entry) => entry.includes("127.0.0.1"))).toBe(false);
   });
+
+  it("normaliza BROWSER_USE_WORKER_URL com espaços/barras finais e usa default quando vazio", async () => {
+    const calledEndpoints: string[] = [];
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      calledEndpoints.push(url);
+      return new Response(JSON.stringify({ ok: true, offers: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    globalThis.fetch = fetchMock as typeof fetch;
+
+    process.env.BROWSER_USE_WORKER_URL = "  http://worker.test:8795///  ";
+    await ScraperService.scrapeViaBrowserUseWorker("https://www.kabum.com.br/produto/123", "KaBuM!");
+    expect(calledEndpoints[0]).toBe("http://worker.test:8795/extract-offer");
+
+    delete process.env.BROWSER_USE_WORKER_URL;
+    await ScraperService.scrapeViaBrowserUseWorker("https://www.kabum.com.br/produto/123", "KaBuM!");
+    expect(calledEndpoints[1]).toBe("http://localhost:8795/extract-offer");
+  });
 });
