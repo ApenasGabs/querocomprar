@@ -12,7 +12,7 @@ export interface ScrapedOffer {
   image_url?: string;
 }
 
-const DEFAULT_WORKER_URL = process.env.BROWSER_USE_WORKER_URL || "http://localhost:8795";
+const DEFAULT_WORKER_URL = "http://localhost:8795";
 const WORKER_TIMEOUT_MS = 25_000;
 const HTTP_TIMEOUT_MS = 12_000;
 
@@ -318,7 +318,7 @@ export class ScraperService {
   }
 
   private static getWorkerUrl(): string {
-    return (process.env.BROWSER_USE_WORKER_URL || DEFAULT_WORKER_URL).replace(/\/$/, "");
+    return (process.env.BROWSER_USE_WORKER_URL?.trim() || DEFAULT_WORKER_URL).replace(/\/+$/, "");
   }
 
   /**
@@ -500,8 +500,9 @@ export class ScraperService {
       return [];
     }
 
+    const endpoint = `${this.getWorkerUrl()}/extract-offer`;
+
     try {
-      const endpoint = `${this.getWorkerUrl()}/extract-offer`;
       const res = await fetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -514,7 +515,7 @@ export class ScraperService {
       });
 
       if (!res.ok) {
-        console.warn(`[Scraper] browser-use-worker retornou HTTP ${res.status} para "${url}"`);
+        console.warn(`[Scraper] browser-use-worker (${endpoint}) retornou HTTP ${res.status} para "${url}"`);
         return [];
       }
 
@@ -532,7 +533,7 @@ export class ScraperService {
           image_url: typeof o.image_url === "string" ? o.image_url : undefined,
         }));
     } catch (err) {
-      console.warn(`[Scraper] Falha ao consultar browser-use-worker para "${url}":`, err);
+      console.warn(`[Scraper] Falha ao consultar browser-use-worker (${endpoint}) para "${url}":`, err);
       return [];
     }
   }
